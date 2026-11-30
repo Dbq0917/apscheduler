@@ -309,7 +309,15 @@ class MongoDBDataStore(BaseExternalDataStore):
             await self._event_broker.publish(event)
 
     async def remove_schedules(self, ids: Iterable[str]) -> None:
-        filters = {"_id": {"$in": list(ids)}} if ids is not None else {}
+        schedule_ids = list(ids)
+        filters = {"_id": {"$in": schedule_ids}} if ids is not None else {}
+        job_filters = {
+            "schedule_id": {"$in": schedule_ids},
+            "$or": [
+                {"acquired_by": {"$exists": False}},
+                {"acquired_by": None},
+            ],
+        }
         async for attempt in self._retry():
             with attempt:
                 async with (
@@ -321,6 +329,8 @@ class MongoDBDataStore(BaseExternalDataStore):
                     new_ids = [(doc["_id"], doc["task_id"]) async for doc in cursor]
                     if new_ids:
                         await self._schedules.delete_many(filters, session=session)
+                    if schedule_ids:
+                        await self._jobs.delete_many(job_filters, session=session)
 
         for schedule_id, task_id in new_ids:
             await self._event_broker.publish(
@@ -421,45 +431,95 @@ class MongoDBDataStore(BaseExternalDataStore):
     async def release_schedules(
         self, scheduler_id: str, results: Sequence[ScheduleResult]
     ) -> None:
-        updated_schedules: list[tuple[str, datetime | None]] = []
-        finished_schedule_ids: list[str] = []
         task_ids = {result.schedule_id: result.task_id for result in results}
+        result_ids = [result.schedule_id for result in results]
 
-        requests: list[UpdateOne | DeleteOne] = []
-        for result in results:
-            filters = {"_id": result.schedule_id, "acquired_by": scheduler_id}
-            try:
-                serialized_trigger = self.serializer.serialize(result.trigger)
-            except SerializationError:
-                self._logger.exception(
-                    "Error serializing schedule %r – removing from data store",
-                    result.schedule_id,
-                )
-                requests.append(DeleteOne(filters))
-                finished_schedule_ids.append(result.schedule_id)
-                continue
+        async for attempt in self._retry():
+            with attempt:
+                updated_schedules: list[tuple[str, datetime | None]] = []
+                finished_schedule_ids: list[str] = []
+                requests: list[UpdateOne | DeleteOne] = []
 
-            update = {
-                "$unset": {
-                    "acquired_by": True,
-                    "acquired_until": True,
-                    "acquired_until_utcoffset": True,
-                },
-                "$set": {
-                    "trigger": serialized_trigger,
-                    **marshal_timestamp(result.last_fire_time, "last_fire_time"),
-                    **marshal_timestamp(result.next_fire_time, "next_fire_time"),
-                },
-            }
-            requests.append(UpdateOne(filters, update))
-            updated_schedules.append((result.schedule_id, result.next_fire_time))
+                async with self._client.start_session() as session:
+                    existing_ids: set[str] = set()
+                    owned_ids: set[str] = set()
+                    if result_ids:
+                        async with self._schedules.find(
+                            {"_id": {"$in": result_ids}},
+                            projection=["_id", "acquired_by"],
+                            session=session,
+                        ) as cursor:
+                            async for document in cursor:
+                                existing_ids.add(document["_id"])
+                                if document.get("acquired_by") == scheduler_id:
+                                    owned_ids.add(document["_id"])
 
-        if requests:
-            async for attempt in self._retry():
-                with attempt:
-                    async with self._client.start_session() as session:
+                    removed_ids = [
+                        schedule_id
+                        for schedule_id in result_ids
+                        if schedule_id not in existing_ids
+                    ]
+
+                    for result in results:
+                        if result.schedule_id not in owned_ids:
+                            continue
+
+                        filters = {
+                            "_id": result.schedule_id,
+                            "acquired_by": scheduler_id,
+                        }
+                        try:
+                            serialized_trigger = self.serializer.serialize(
+                                result.trigger
+                            )
+                        except SerializationError:
+                            self._logger.exception(
+                                "Error serializing schedule %r – removing from data "
+                                "store",
+                                result.schedule_id,
+                            )
+                            requests.append(DeleteOne(filters))
+                            finished_schedule_ids.append(result.schedule_id)
+                            continue
+
+                        update = {
+                            "$unset": {
+                                "acquired_by": True,
+                                "acquired_until": True,
+                                "acquired_until_utcoffset": True,
+                            },
+                            "$set": {
+                                "trigger": serialized_trigger,
+                                **marshal_timestamp(
+                                    result.last_fire_time, "last_fire_time"
+                                ),
+                                **marshal_timestamp(
+                                    result.next_fire_time, "next_fire_time"
+                                ),
+                            },
+                        }
+                        requests.append(UpdateOne(filters, update))
+                        updated_schedules.append(
+                            (result.schedule_id, result.next_fire_time)
+                        )
+
+                    if requests:
                         await self._schedules.bulk_write(
                             requests, ordered=False, session=session
+                        )
+
+                    # Cancel pending jobs of schedules that were removed while they
+                    # were being processed.
+                    if removed_ids:
+                        await self._jobs.delete_many(
+                            {
+                                "schedule_id": {"$in": removed_ids},
+                                "$or": [
+                                    {"acquired_by": {"$exists": False}},
+                                    {"acquired_by": None},
+                                ],
+                            },
+                            session=session,
                         )
 
         for schedule_id, next_fire_time in updated_schedules:

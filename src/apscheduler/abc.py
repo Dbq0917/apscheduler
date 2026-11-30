@@ -237,6 +237,9 @@ class DataStore(metaclass=ABCMeta):
         """
         Remove schedules from the data store.
 
+        Any jobs created from the removed schedules that have not been acquired yet are
+        also removed. Jobs that have already been acquired are left to finish.
+
         :param ids: a specific set of schedule IDs to remove
         """
 

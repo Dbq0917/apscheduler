@@ -595,13 +595,14 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             await self._event_broker.publish(event)
 
     async def remove_schedules(self, ids: Iterable[str]) -> None:
+        schedule_ids = list(ids)
         async for attempt in self._retry():
             with attempt:
                 async with self._begin_transaction() as conn:
                     if self._supports_update_returning:
                         delete_returning = (
                             self._t_schedules.delete()
-                            .where(self._t_schedules.c.id.in_(ids))
+                            .where(self._t_schedules.c.id.in_(schedule_ids))
                             .returning(
                                 self._t_schedules.c.id, self._t_schedules.c.task_id
                             )
@@ -613,7 +614,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                     else:
                         query = select(
                             self._t_schedules.c.id, self._t_schedules.c.task_id
-                        ).where(self._t_schedules.c.id.in_(ids))
+                        ).where(self._t_schedules.c.id.in_(schedule_ids))
                         ids_to_remove: list[str] = []
                         removed_ids = []
                         for schedule_id, task_id in await self._execute(conn, query):
@@ -624,6 +625,15 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                             self._t_schedules.c.id.in_(ids_to_remove)
                         )
                         await self._execute(conn, delete)
+
+                    # Cancel pending jobs belonging to the removed schedules.
+                    # Already acquired (running) jobs are left untouched.
+                    if schedule_ids:
+                        delete_jobs = self._t_jobs.delete().where(
+                            self._t_jobs.c.schedule_id.in_(schedule_ids),
+                            self._t_jobs.c.acquired_by.is_(None),
+                        )
+                        await self._execute(conn, delete_jobs)
 
         for schedule_id, task_id in removed_ids:
             await self._event_broker.publish(
@@ -705,13 +715,43 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         next_fire_times = {
             result.schedule_id: result.next_fire_time for result in results
         }
+        result_ids = [result.schedule_id for result in results]
         async for attempt in self._retry():
             with attempt:
                 async with self._begin_transaction() as conn:
                     update_events: list[ScheduleUpdated] = []
                     finished_schedule_ids: list[str] = []
                     update_args: list[dict[str, Any]] = []
+
+                    # A schedule may have been removed (e.g. from an event handler)
+                    # between acquisition and release. Look up the schedules that still
+                    # exist (and are still owned by this scheduler) so that the update
+                    # and the resulting events are skipped for the removed ones.
+                    existing_query = select(
+                        self._t_schedules.c.id, self._t_schedules.c.acquired_by
+                    ).where(self._t_schedules.c.id.in_(result_ids))
+                    if result_ids:
+                        existing_query = existing_query.with_for_update()
+
+                    existing_rows = (
+                        (await self._execute(conn, existing_query)).all()
+                        if result_ids
+                        else []
+                    )
+                    existing_ids = {row[0] for row in existing_rows}
+                    owned_ids = {
+                        row[0] for row in existing_rows if row[1] == scheduler_id
+                    }
+                    removed_ids = [
+                        schedule_id
+                        for schedule_id in result_ids
+                        if schedule_id not in existing_ids
+                    ]
+
                     for result in results:
+                        if result.schedule_id not in owned_ids:
+                            continue
+
                         try:
                             serialized_trigger = self.serializer.serialize(
                                 result.trigger
@@ -780,9 +820,8 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                 **extra_values,
                             )
                         )
-                        # TODO: actually check which rows were updated?
                         await self._execute(conn, update, update_args)
-                        updated_ids = list(next_fire_times)
+                        updated_ids = [arg["p_id"] for arg in update_args]
 
                         for schedule_id in updated_ids:
                             event = ScheduleUpdated(
@@ -791,6 +830,15 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                 next_fire_time=next_fire_times[schedule_id],
                             )
                             update_events.append(event)
+
+                    # Cancel pending jobs of schedules that were removed while they
+                    # were being processed.
+                    if removed_ids:
+                        delete_jobs = self._t_jobs.delete().where(
+                            self._t_jobs.c.schedule_id.in_(removed_ids),
+                            self._t_jobs.c.acquired_by.is_(None),
+                        )
+                        await self._execute(conn, delete_jobs)
 
                     # Remove schedules that failed to serialize
                     if finished_schedule_ids:

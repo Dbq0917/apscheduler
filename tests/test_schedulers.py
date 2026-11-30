@@ -45,6 +45,7 @@ from apscheduler import (
     ScheduleLookupError,
     Scheduler,
     ScheduleRemoved,
+    ScheduleResult,
     SchedulerRole,
     SchedulerStarted,
     SchedulerStopped,
@@ -329,6 +330,65 @@ class TestAsyncScheduler:
                 assert event.schedule_id == "foo"
                 assert event.task_id == f"{__name__}:dummy_async_job"
                 assert not event.finished
+
+    async def test_remove_schedule_while_being_processed(
+        self, raw_datastore: DataStore, timezone: ZoneInfo
+    ) -> None:
+        async with AsyncScheduler(data_store=raw_datastore) as scheduler:
+            now = datetime.now(UTC)
+            trigger = DateTrigger(now)
+            schedule_id = await scheduler.add_schedule(
+                dummy_async_job, trigger, id="foo"
+            )
+
+            # Simulate the scheduling loop having just acquired the schedule.
+            (acquired,) = await raw_datastore.acquire_schedules(
+                scheduler.identity, scheduler.lease_duration, 1
+            )
+
+            # This job has already been acquired by another worker and must survive
+            # the removal of its schedule.
+            running_job = Job(
+                task_id=acquired.task_id,
+                schedule_id=schedule_id,
+                executor=acquired.job_executor,
+                acquired_by="other-scheduler",
+                acquired_until=now + timedelta(minutes=1),
+            )
+            await raw_datastore.add_job(running_job)
+
+            # This job has not been acquired yet, so removing the schedule must
+            # cancel it.
+            pending_job = Job(
+                task_id=acquired.task_id,
+                schedule_id=schedule_id,
+                executor=acquired.job_executor,
+                scheduled_fire_time=now,
+            )
+            await raw_datastore.add_job(pending_job)
+
+            await scheduler.remove_schedule(schedule_id)
+            jobs = await scheduler.get_jobs()
+            assert [job.id for job in jobs] == [running_job.id]
+
+            # The scheduling loop writes back its result after the removal. This
+            # must be treated as a normal no-op rather than crashing the loop.
+            await raw_datastore.release_schedules(
+                scheduler.identity,
+                [
+                    ScheduleResult(
+                        schedule_id=schedule_id,
+                        task_id=acquired.task_id,
+                        trigger=acquired.trigger,
+                        last_fire_time=now,
+                        next_fire_time=None,
+                    )
+                ],
+            )
+
+            assert not await scheduler.get_schedules()
+            jobs = await scheduler.get_jobs()
+            assert [job.id for job in jobs] == [running_job.id]
 
     async def test_add_job_wait_result(self, raw_datastore: DataStore) -> None:
         send, receive = create_memory_object_stream[Event](2)

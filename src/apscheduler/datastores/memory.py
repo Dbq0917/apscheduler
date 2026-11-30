@@ -130,16 +130,47 @@ class MemoryDataStore(BaseDataStore):
     async def remove_schedules(
         self, ids: Iterable[str], *, finished: bool = False
     ) -> None:
-        for schedule_id in ids:
+        schedule_ids = list(ids)
+        removed_schedules: list[Schedule] = []
+        for schedule_id in schedule_ids:
             schedule = self._schedules_by_id.pop(schedule_id, None)
             if schedule:
                 self._schedules.remove(schedule)
-                event = ScheduleRemoved(
-                    schedule_id=schedule.id,
-                    task_id=schedule.task_id,
-                    finished=finished,
-                )
-                await self._event_broker.publish(event)
+                removed_schedules.append(schedule)
+
+        # Cancel any pending jobs that were created from the removed schedules.
+        # Jobs that have already been acquired are left alone so that they can finish.
+        self._remove_schedule_jobs(schedule_ids)
+
+        for schedule in removed_schedules:
+            event = ScheduleRemoved(
+                schedule_id=schedule.id,
+                task_id=schedule.task_id,
+                finished=finished,
+            )
+            await self._event_broker.publish(event)
+
+    def _remove_schedule_jobs(self, schedule_ids: Iterable[str]) -> None:
+        for schedule_id in schedule_ids:
+            schedule_jobs = self._jobs_by_schedule_id.get(schedule_id)
+            if not schedule_jobs:
+                continue
+
+            for job in list(schedule_jobs):
+                if job.acquired_by is not None:
+                    continue
+
+                self._jobs_by_id.pop(job.id, None)
+                task_jobs = self._jobs_by_task_id.get(job.task_id)
+                if task_jobs is not None:
+                    task_jobs.discard(job)
+                    if not task_jobs:
+                        del self._jobs_by_task_id[job.task_id]
+
+                schedule_jobs.discard(job)
+
+            if not schedule_jobs:
+                del self._jobs_by_schedule_id[schedule_id]
 
     async def acquire_schedules(
         self, scheduler_id: str, lease_duration: timedelta, limit: int
@@ -177,8 +208,14 @@ class MemoryDataStore(BaseDataStore):
     ) -> None:
         # Send update events for schedules
         for result in results:
+            schedule = self._schedules_by_id.get(result.schedule_id)
+            if schedule is None:
+                # The schedule was removed after it was acquired. Discard any jobs
+                # that may have been created for it in the meantime.
+                self._remove_schedule_jobs([result.schedule_id])
+                continue
+
             # Remove the schedule
-            schedule = self._schedules_by_id[result.schedule_id]
             index = self._find_schedule_index(schedule)
             del self._schedules[index]
 
