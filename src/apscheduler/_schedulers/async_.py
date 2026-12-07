@@ -1179,7 +1179,7 @@ class AsyncScheduler:
                 result = JobResult.from_job(
                     job, JobOutcome.missed_start_deadline, finished_at=start_time
                 )
-                await self.data_store.release_job(self.identity, job, result)
+                await self._release_job_result(job, result)
                 return
 
             try:
@@ -1196,7 +1196,7 @@ class AsyncScheduler:
                     result = JobResult.from_job(
                         job, JobOutcome.cancelled, started_at=start_time
                     )
-                    await self.data_store.release_job(self.identity, job, result)
+                    await self._release_job_result(job, result)
             except BaseException as exc:
                 if isinstance(exc, Exception):
                     self.logger.exception("Job %s raised an exception", job.id)
@@ -1211,7 +1211,7 @@ class AsyncScheduler:
                     started_at=start_time,
                     exception=exc,
                 )
-                await self.data_store.release_job(self.identity, job, result)
+                await self._release_job_result(job, result)
                 if not isinstance(exc, Exception):
                     raise
             else:
@@ -1222,8 +1222,15 @@ class AsyncScheduler:
                     started_at=start_time,
                     return_value=retval,
                 )
-                await self.data_store.release_job(self.identity, job, result)
+                await self._release_job_result(job, result)
             finally:
                 current_job.reset(token)
         finally:
             self._running_jobs.remove(job)
+
+    async def _release_job_result(self, job: Job, result: JobResult) -> None:
+        # Terminal finalization must not be interrupted by job cancellation or
+        # scheduler shutdown. If it were, the lease reaper/cleanup could later emit
+        # a second, conflicting terminal outcome for the same job.
+        with CancelScope(shield=True):
+            await self.data_store.release_job(self.identity, job, result)

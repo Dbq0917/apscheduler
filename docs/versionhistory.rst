@@ -6,6 +6,11 @@ APScheduler, see the :doc:`migration section <migration>`.
 
 **UNRELEASED**
 
+- Fixed duplicate or conflicting ``JobReleased`` notifications when normal job
+  finalization raced with expired-lease cleanup, abandoned-job reaping, or another
+  scheduler instance. Each job now has one atomic terminal claim: only the winning
+  release records the result, updates the running-job counter, and publishes the
+  terminal event in the memory, SQLAlchemy, and MongoDB data stores
 - **BREAKING** Switched the MongoDB data store to use the asynchronous API in
   ``pymongo`` and bumped the minimum ``pymongo`` version to v4.13.0
 - Bumped up the CBOR serializer's ``cbor2`` dependency to v6.0+

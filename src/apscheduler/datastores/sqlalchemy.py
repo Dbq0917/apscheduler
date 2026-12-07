@@ -908,13 +908,10 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                     if not result:
                         return []
 
-                    acquired_jobs: list[Job] = []
+                    candidate_jobs: list[Job] = []
                     discarded_jobs: list[_JobDiscard] = []
                     task_job_slots_left: dict[str, float] = defaultdict(
                         lambda: float("inf")
-                    )
-                    running_job_count_increments: dict[str, int] = defaultdict(
-                        lambda: 0
                     )
                     for row in result:
                         job_dict = row._asdict()
@@ -970,41 +967,73 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                             continue
 
                         task_job_slots_left[job.task_id] -= 1
-                        running_job_count_increments[job.task_id] += 1
                         job.acquired_by = scheduler_id
                         job.acquired_until = acquired_until
-                        acquired_jobs.append(job)
-                        events.append(
-                            JobAcquired.from_job(job, scheduler_id=scheduler_id)
-                        )
+                        candidate_jobs.append(job)
 
-                    if acquired_jobs:
+                    acquired_jobs: list[Job] = []
+                    if candidate_jobs:
                         # Mark the acquired jobs as acquired by this worker
-                        acquired_job_ids = [job.id for job in acquired_jobs]
+                        candidate_job_ids = [job.id for job in candidate_jobs]
+                        claimable = or_(
+                            self._t_jobs.c.acquired_until.is_(None),
+                            self._t_jobs.c.acquired_until < now,
+                        )
                         update = (
                             self._t_jobs.update()
                             .values(
                                 acquired_by=scheduler_id, acquired_until=acquired_until
                             )
-                            .where(self._t_jobs.c.id.in_(acquired_job_ids))
+                            .where(
+                                self._t_jobs.c.id.in_(candidate_job_ids),
+                                claimable,
+                            )
                         )
                         await self._execute(conn, update)
 
-                        # Increment the running job counters on each task
-                        p_id: BindParameter = bindparam("p_id")
-                        p_increment: BindParameter = bindparam("p_increment")
-                        params = [
-                            {"p_id": task_id, "p_increment": increment}
-                            for task_id, increment in running_job_count_increments.items()
-                        ]
-                        update = (
-                            self._t_tasks.update()
-                            .values(
-                                running_jobs=self._t_tasks.c.running_jobs + p_increment
-                            )
-                            .where(self._t_tasks.c.id == p_id)
+                        # Verify the conditional claim. On backends without row-level
+                        # locking (notably SQLite), another scheduler may have claimed
+                        # the same candidate first; only jobs still owned by this
+                        # scheduler are returned, counted and announced.
+                        owned_query = select(self._t_jobs.c.id).where(
+                            self._t_jobs.c.id.in_(candidate_job_ids),
+                            self._t_jobs.c.acquired_by == scheduler_id,
                         )
-                        await self._execute(conn, update, params)
+                        owned_result = await self._execute(conn, owned_query)
+                        owned_job_ids = {row[0] for row in owned_result}
+                        acquired_jobs = [
+                            job for job in candidate_jobs if job.id in owned_job_ids
+                        ]
+
+                        if acquired_jobs:
+                            # Increment the running job counters on each task
+                            running_job_count_increments: dict[str, int] = defaultdict(
+                                lambda: 0
+                            )
+                            for job in acquired_jobs:
+                                running_job_count_increments[job.task_id] += 1
+                            p_id: BindParameter = bindparam("p_id")
+                            p_increment: BindParameter = bindparam("p_increment")
+                            params = [
+                                {"p_id": task_id, "p_increment": increment}
+                                for task_id, increment in (
+                                    running_job_count_increments.items()
+                                )
+                            ]
+                            update = (
+                                self._t_tasks.update()
+                                .values(
+                                    running_jobs=self._t_tasks.c.running_jobs
+                                    + p_increment
+                                )
+                                .where(self._t_tasks.c.id == p_id)
+                            )
+                            await self._execute(conn, update, params)
+
+                            events.extend(
+                                JobAcquired.from_job(job, scheduler_id=scheduler_id)
+                                for job in acquired_jobs
+                            )
 
                     # Discard the jobs that could not start
                     for discard in discarded_jobs:
@@ -1015,21 +1044,22 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                             expires_at=discard.result_expires_at,
                             exception=discard.exception,
                         )
-                        events.append(
-                            await self._release_job(
-                                conn,
-                                result,
-                                scheduler_id,
-                                discard.task_id,
-                                discard.schedule_id,
-                                discard.scheduled_fire_time,
-                                decrement_running_job_count=False,
-                            )
+                        discard_event = await self._release_job(
+                            conn,
+                            result,
+                            scheduler_id,
+                            discard.task_id,
+                            discard.schedule_id,
+                            discard.scheduled_fire_time,
+                            decrement_running_job_count=False,
+                            enforce_ownership=False,
                         )
+                        if discard_event is not None:
+                            events.append(discard_event)
 
         # Publish the appropriate events
-        for event in events:
-            await self._event_broker.publish(event)
+        for published_event in events:
+            await self._event_broker.publish(published_event)
 
         return acquired_jobs
 
@@ -1043,7 +1073,20 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         scheduled_fire_time: datetime | None = None,
         *,
         decrement_running_job_count: bool = True,
-    ) -> JobReleased:
+        enforce_ownership: bool = True,
+    ) -> JobReleased | None:
+        # Delete the job atomically. The row count is the terminal-state claim:
+        # a concurrent release, lease reaper or cleanup may have already finalized
+        # this job, in which case this caller must not record another outcome or
+        # publish another JobReleased event.
+        delete = self._t_jobs.delete().where(self._t_jobs.c.id == result.job_id)
+        if enforce_ownership:
+            delete = delete.where(self._t_jobs.c.acquired_by == scheduler_id)
+
+        deleted = await self._execute(conn, delete)
+        if deleted.rowcount == 0:
+            return None
+
         # Record the job result
         if result.expires_at > result.finished_at:
             marshalled = result.marshal(self.serializer)
@@ -1059,10 +1102,6 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             )
             await self._execute(conn, update)
 
-        # Delete the job
-        delete = self._t_jobs.delete().where(self._t_jobs.c.id == result.job_id)
-        await self._execute(conn, delete)
-
         # Create the event, to be sent after commit
         return JobReleased.from_result(
             result, scheduler_id, task_id, schedule_id, scheduled_fire_time
@@ -1072,7 +1111,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         async for attempt in self._retry():
             with attempt:
                 async with self._begin_transaction() as conn:
-                    event = await self._release_job(
+                    release_event = await self._release_job(
                         conn,
                         result,
                         scheduler_id,
@@ -1081,8 +1120,9 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         job.scheduled_fire_time,
                     )
 
-        # Notify other schedulers
-        await self._event_broker.publish(event)
+        if release_event is not None:
+            # Notify other schedulers
+            await self._event_broker.publish(release_event)
 
     async def get_job_result(self, job_id: UUID) -> JobResult | None:
         async for attempt in self._retry():
@@ -1152,7 +1192,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                 self.serializer, {**job_dict, "args": (), "kwargs": {}}
                             )
                             result = JobResult.from_job(job, JobOutcome.abandoned)
-                            event = await self._release_job(
+                            released_event = await self._release_job(
                                 conn,
                                 result,
                                 scheduler_id,
@@ -1160,10 +1200,11 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                 job.schedule_id,
                                 job.scheduled_fire_time,
                             )
-                            events.append(event)
+                            if released_event is not None:
+                                events.append(released_event)
 
-            for event in events:
-                await self._event_broker.publish(event)
+            for published_event in events:
+                await self._event_broker.publish(published_event)
 
     async def cleanup(self) -> None:
         async for attempt in self._retry():
@@ -1196,16 +1237,16 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                             finished_at=now,
                             expires_at=now + row.result_expiration_time,
                         )
-                        events.append(
-                            await self._release_job(
-                                conn,
-                                result,
-                                row.acquired_by,
-                                row.task_id,
-                                row.schedule_id,
-                                row.scheduled_fire_time,
-                            )
+                        released_event = await self._release_job(
+                            conn,
+                            result,
+                            row.acquired_by,
+                            row.task_id,
+                            row.schedule_id,
+                            row.scheduled_fire_time,
                         )
+                        if released_event is not None:
+                            events.append(released_event)
 
                     # Release any schedules whose leases have expired
                     columns = [
@@ -1269,5 +1310,5 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         )
 
                 # Publish any events produced from the operations
-                for event in events:
-                    await self._event_broker.publish(event)
+                for published_event in events:
+                    await self._event_broker.publish(published_event)

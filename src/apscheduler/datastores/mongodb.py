@@ -605,7 +605,7 @@ class MongoDBDataStore(BaseExternalDataStore):
                     except DeserializationError as exc:
                         # Deserialization failed, so record the exception as the job
                         # result
-                        result = JobResult(
+                        discard_result = JobResult(
                             job_id=doc["id"],
                             outcome=JobOutcome.missed_start_deadline,
                             finished_at=now,
@@ -613,37 +613,39 @@ class MongoDBDataStore(BaseExternalDataStore):
                             + timedelta(seconds=doc["result_expiration_time"]),
                             exception=exc,
                         )
-                        events.append(
-                            await self._release_job(
-                                session,
-                                result,
-                                scheduler_id,
-                                doc["task_id"],
-                                doc["schedule_id"],
-                                doc["scheduled_fire_time"],
-                                decrement_running_job_count=False,
-                            )
+                        discard_event = await self._release_job(
+                            session,
+                            discard_result,
+                            scheduler_id,
+                            doc["task_id"],
+                            doc["schedule_id"],
+                            doc["scheduled_fire_time"],
+                            decrement_running_job_count=False,
+                            enforce_ownership=False,
                         )
+                        if discard_event is not None:
+                            events.append(discard_event)
                         continue
 
                     # Discard the job if its start deadline has passed
                     if job.start_deadline and job.start_deadline < now:
-                        result = JobResult.from_job(
+                        discard_result = JobResult.from_job(
                             job,
                             JobOutcome.missed_start_deadline,
                             finished_at=now,
                         )
-                        events.append(
-                            await self._release_job(
-                                session,
-                                result,
-                                scheduler_id,
-                                job.task_id,
-                                job.schedule_id,
-                                job.scheduled_fire_time,
-                                decrement_running_job_count=False,
-                            )
+                        discard_event = await self._release_job(
+                            session,
+                            discard_result,
+                            scheduler_id,
+                            job.task_id,
+                            job.schedule_id,
+                            job.scheduled_fire_time,
+                            decrement_running_job_count=False,
+                            enforce_ownership=False,
                         )
+                        if discard_event is not None:
+                            events.append(discard_event)
                         continue
 
                     # Try to increment the task's running jobs count
@@ -697,8 +699,8 @@ class MongoDBDataStore(BaseExternalDataStore):
                     )
 
         # Publish the appropriate events
-        for event in events:
-            await self._event_broker.publish(event)
+        for published_event in events:
+            await self._event_broker.publish(published_event)
 
         return acquired_jobs
 
@@ -712,16 +714,25 @@ class MongoDBDataStore(BaseExternalDataStore):
         scheduled_fire_time: datetime | None = None,
         *,
         decrement_running_job_count: bool = True,
-    ) -> JobReleased:
+        enforce_ownership: bool = True,
+    ) -> JobReleased | None:
+        # Claim the terminal transition with a conditional delete. Only the caller
+        # that removes the current job document may record the result and broadcast
+        # the final event; racing release/cleanup/reaper calls become no-ops.
+        delete_filter: dict[str, Any] = {"_id": result.job_id}
+        if enforce_ownership:
+            delete_filter["acquired_by"] = scheduler_id
+
+        delete_result = await self._jobs.delete_one(delete_filter, session=session)
+        if delete_result.deleted_count == 0:
+            return None
+
         # Record the job result
         if result.expires_at > result.finished_at:
             document = result.marshal(self.serializer)
             document["_id"] = document.pop("job_id")
             marshal_document(document)
             await self._jobs_results.insert_one(document, session=session)
-
-        # Delete the job
-        await self._jobs.delete_one({"_id": result.job_id}, session=session)
 
         # Decrement the running jobs counter if the job had been successfully acquired
         if decrement_running_job_count:
@@ -740,7 +751,7 @@ class MongoDBDataStore(BaseExternalDataStore):
         async for attempt in self._retry():
             with attempt:
                 async with self._client.start_session() as session:
-                    event = await self._release_job(
+                    release_event = await self._release_job(
                         session,
                         result,
                         scheduler_id,
@@ -749,8 +760,9 @@ class MongoDBDataStore(BaseExternalDataStore):
                         job.scheduled_fire_time,
                     )
 
-                    # Notify other schedulers
-                    await self._event_broker.publish(event)
+                    if release_event is not None:
+                        # Notify other schedulers
+                        await self._event_broker.publish(release_event)
 
     async def get_job_result(self, job_id: UUID) -> JobResult | None:
         async for attempt in self._retry():
@@ -814,7 +826,7 @@ class MongoDBDataStore(BaseExternalDataStore):
                             self.serializer, {**doc, "args": (), "kwargs": {}}
                         )
                         result = JobResult.from_job(job, JobOutcome.abandoned)
-                        event = await self._release_job(
+                        released_event = await self._release_job(
                             session,
                             result,
                             scheduler_id,
@@ -822,10 +834,11 @@ class MongoDBDataStore(BaseExternalDataStore):
                             job.schedule_id,
                             job.scheduled_fire_time,
                         )
-                        events.append(event)
+                        if released_event is not None:
+                            events.append(released_event)
 
-            for event in events:
-                await self._event_broker.publish(event)
+            for published_event in events:
+                await self._event_broker.publish(published_event)
 
     async def cleanup(self) -> None:
         events: list[JobReleased | ScheduleRemoved | ScheduleUpdated] = []
@@ -879,16 +892,16 @@ class MongoDBDataStore(BaseExternalDataStore):
                                 expires_at=now
                                 + timedelta(seconds=doc["result_expiration_time"]),
                             )
-                            events.append(
-                                await self._release_job(
-                                    session,
-                                    result,
-                                    doc["acquired_by"],
-                                    doc["task_id"],
-                                    doc["schedule_id"],
-                                    doc["scheduled_fire_time"],
-                                )
+                            released_event = await self._release_job(
+                                session,
+                                result,
+                                doc["acquired_by"],
+                                doc["task_id"],
+                                doc["schedule_id"],
+                                doc["scheduled_fire_time"],
                             )
+                            if released_event is not None:
+                                events.append(released_event)
 
                     # Release any schedules whose leases have expired
                     expired_schedule_ids: list[str] = []
@@ -942,5 +955,5 @@ class MongoDBDataStore(BaseExternalDataStore):
                             )
 
         # Publish any events produced from the operations
-        for event in events:
-            await self._event_broker.publish(event)
+        for published_event in events:
+            await self._event_broker.publish(published_event)

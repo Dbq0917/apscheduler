@@ -331,6 +331,11 @@ class DataStore(metaclass=ABCMeta):
         """
         Release the claim on the given job and record the result.
 
+        Finalization must be atomic and idempotent for a job ID. If another
+        release, lease reaper, or cleanup run has already finalized the job, the
+        losing call must not record another result, update the running-job counter
+        again, or publish another :class:`~apscheduler.JobReleased` event.
+
         :param scheduler_id: unique identifier of the scheduler
         :param job: the job to be released
         :param result: the result of the job

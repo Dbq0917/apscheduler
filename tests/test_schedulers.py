@@ -1030,6 +1030,60 @@ class TestAsyncScheduler:
                 await scheduler.add_job("dummyjob")
                 await scheduler.run_until_stopped()
 
+    async def test_two_schedulers_share_one_terminal_outcome(
+        self, raw_datastore: DataStore
+    ) -> None:
+        event_broker = LocalEventBroker()
+        scheduler1 = AsyncScheduler(
+            data_store=raw_datastore,
+            event_broker=event_broker,
+            identity="scheduler-a",
+            cleanup_interval=None,
+        )
+        scheduler2 = AsyncScheduler(
+            data_store=raw_datastore,
+            event_broker=event_broker,
+            identity="scheduler-b",
+            cleanup_interval=None,
+        )
+
+        async with AsyncExitStack() as exit_stack:
+            await exit_stack.enter_async_context(scheduler1)
+            await exit_stack.enter_async_context(scheduler2)
+            send, receive = create_memory_object_stream[Event](10)
+            exit_stack.enter_context(send)
+            exit_stack.enter_context(receive)
+            subscription = event_broker.subscribe(send.send, {JobReleased})
+
+            try:
+                job_id = await scheduler1.add_job(
+                    dummy_async_job, result_expiration_time=timedelta(minutes=1)
+                )
+                await scheduler1.start_in_background()
+                await scheduler2.start_in_background()
+
+                with fail_after(5):
+                    event = await receive.receive()
+
+                assert isinstance(event, JobReleased)
+                assert event.job_id == job_id
+                assert event.outcome is JobOutcome.success
+
+                await sleep(0.3)
+                with pytest.raises(WouldBlock):
+                    receive.receive_nowait()
+
+                assert await raw_datastore.get_jobs() == []
+                task = await raw_datastore.get_task("test_schedulers:dummy_async_job")
+                assert task.running_jobs == 0
+            finally:
+                subscription.unsubscribe()
+                await scheduler1.stop()
+                await scheduler2.stop()
+                with fail_after(5):
+                    await scheduler1.wait_until_stopped()
+                    await scheduler2.wait_until_stopped()
+
     @pytest.mark.parametrize(
         "trigger_type, run_job",
         [

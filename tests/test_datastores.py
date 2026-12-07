@@ -22,6 +22,7 @@ from apscheduler import (
     Event,
     Job,
     JobOutcome,
+    JobReleased,
     JobResult,
     Schedule,
     ScheduleAdded,
@@ -562,6 +563,113 @@ async def test_job_release_cancelled(datastore: DataStore) -> None:
     # Check that the job and its result are gone
     assert not await datastore.get_jobs({acquired[0].id})
     assert not await datastore.get_job_result(acquired[0].id)
+
+
+async def test_job_release_is_terminal_and_idempotent(datastore: DataStore) -> None:
+    await datastore.add_task(
+        Task(id="task1", func="contextlib:asynccontextmanager", job_executor="async")
+    )
+    job = Job(
+        task_id="task1",
+        executor="async",
+        result_expiration_time=timedelta(minutes=1),
+    )
+    await datastore.add_job(job)
+    acquired = await datastore.acquire_jobs("worker1", timedelta(seconds=30), 1)
+    assert len(acquired) == 1
+
+    released_events: list[JobReleased] = []
+    first_release = anyio.Event()
+
+    def listener(event: Event) -> None:
+        assert isinstance(event, JobReleased)
+        released_events.append(event)
+        first_release.set()
+
+    subscription = datastore._event_broker.subscribe(listener, {JobReleased})
+    try:
+        result = JobResult.from_job(acquired[0], JobOutcome.success, return_value="ok")
+        await datastore.release_job("worker1", acquired[0], result)
+        with anyio.fail_after(3):
+            await first_release.wait()
+
+        conflicting_result = JobResult.from_job(
+            acquired[0],
+            JobOutcome.error,
+            exception=RuntimeError("late failure"),
+        )
+        await datastore.release_job("worker1", acquired[0], conflicting_result)
+        await datastore.cleanup()
+        await anyio.sleep(0.1)
+    finally:
+        subscription.unsubscribe()
+
+    assert len(released_events) == 1
+    assert released_events[0].job_id == job.id
+    assert released_events[0].scheduler_id == "worker1"
+    assert released_events[0].outcome is JobOutcome.success
+    assert (await datastore.get_task("task1")).running_jobs == 0
+    assert not await datastore.get_jobs({job.id})
+
+    stored_result = await datastore.get_job_result(job.id)
+    assert stored_result is not None
+    assert stored_result.outcome is JobOutcome.success
+    assert stored_result.return_value == "ok"
+
+
+@pytest.mark.skipif(
+    platform.python_implementation() != "CPython",
+    reason="time-machine is not available",
+)
+async def test_expired_cleanup_finalization_cannot_be_overturned(
+    datastore: DataStore, time_machine: TimeMachineFixture
+) -> None:
+    time_machine.move_to(datetime(2026, 1, 1, tzinfo=UTC), tick=False)
+    await datastore.add_task(
+        Task(id="task1", func="contextlib:asynccontextmanager", job_executor="async")
+    )
+    job = Job(
+        task_id="task1",
+        executor="async",
+        result_expiration_time=timedelta(minutes=1),
+    )
+    await datastore.add_job(job)
+    acquired = await datastore.acquire_jobs("worker1", timedelta(seconds=30), 1)
+    assert len(acquired) == 1
+
+    released_events: list[JobReleased] = []
+    terminal_event = anyio.Event()
+
+    def listener(event: Event) -> None:
+        assert isinstance(event, JobReleased)
+        released_events.append(event)
+        terminal_event.set()
+
+    subscription = datastore._event_broker.subscribe(listener, {JobReleased})
+    try:
+        time_machine.shift(31)
+        await datastore.cleanup()
+        with anyio.fail_after(3):
+            await terminal_event.wait()
+
+        stale_success = JobResult.from_job(
+            acquired[0], JobOutcome.success, return_value="late success"
+        )
+        await datastore.release_job("worker1", acquired[0], stale_success)
+        await datastore.reap_abandoned_jobs("worker1")
+        await anyio.sleep(0.1)
+    finally:
+        subscription.unsubscribe()
+
+    assert len(released_events) == 1
+    assert released_events[0].job_id == job.id
+    assert released_events[0].scheduler_id == "worker1"
+    assert released_events[0].outcome is JobOutcome.abandoned
+    assert (await datastore.get_task("task1")).running_jobs == 0
+
+    stored_result = await datastore.get_job_result(job.id)
+    assert stored_result is not None
+    assert stored_result.outcome is JobOutcome.abandoned
 
 
 @pytest.mark.skipif(
